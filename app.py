@@ -3,6 +3,9 @@ import requests
 import json
 import base64
 import re
+import time
+import logging
+from typing import Optional, List, Dict, Any
 from pathlib import Path
 from datetime import datetime
 
@@ -15,7 +18,6 @@ except Exception:
     # may still be provided by the environment.
     pass
 
-
 # Centralized config: load from environment once and expose as CONFIG
 def _get_env(key, default=None, cast=str):
     val = os.getenv(key)
@@ -26,6 +28,11 @@ def _get_env(key, default=None, cast=str):
     except Exception:
         return default
 
+log_level = os.getenv("LOG_LEVEL", "DEBUG").upper()
+logging.basicConfig(
+    level=getattr(logging, log_level, logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
 
 CONFIG = {
     # API key (no default)
@@ -78,11 +85,11 @@ class NanoGPTImagePipeline:
             "Content-Type": "application/json"
         }
     
-    def enhance_prompt_with_venice(self, user_prompt):
+    def enhance_prompt_with_venice(self, user_prompt: str) -> Optional[str]:
         """
         Use venice-uncensored model to enhance the image generation prompt
         """
-        print(f"📝 Enhancing prompt with chat model: {self.chat_model}...")
+        logging.getLogger(__name__).info("Enhancing prompt with chat model: %s", self.chat_model)
         
         system_message = """You are a helpful assistant that creates detailed, vivid image generation prompts. 
 When given a simple description, expand it into a detailed prompt suitable for image generation models.
@@ -110,14 +117,14 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
             
             result = response.json()
             enhanced_prompt = result['choices'][0]['message']['content'].strip()
-            print(f"✅ Enhanced prompt: {enhanced_prompt}\n")
+            logging.getLogger(__name__).info("Enhanced prompt: %s", enhanced_prompt)
             return enhanced_prompt
             
         except requests.exceptions.RequestException as e:
-            print(f"❌ Error calling Venice model: {e}")
+            logging.getLogger(__name__).exception("Error calling Venice model: %s", e)
             return None
 
-    def _compute_checks_confidence(self, parsed_checks):
+    def _compute_checks_confidence(self, parsed_checks: List[Dict[str, Any]]) -> tuple[float, List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
         Given a parsed checks array (list of dicts with keys 'check','result','confidence','evidence'),
         compute an aggregate confidence metric. Returns a tuple: (aggregate_confidence, failed_checks_list)
@@ -150,6 +157,29 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
 
         agg = min(confidences) if confidences else 0.0
         return agg, failed, per_check
+
+    def _extract_json_from_text(self, text: str) -> Optional[Any]:
+        """Attempt to extract a JSON array/object from a text blob.
+
+        Strips common Markdown fences and searches for the first JSON array/object.
+        Returns parsed JSON or None.
+        """
+        if not isinstance(text, str):
+            return None
+        cleaned = text.strip()
+        # remove triple-backtick fences if present
+        cleaned = re.sub(r"^```[a-zA-Z0-9]*\n", "", cleaned)
+        cleaned = re.sub(r"\n```$", "", cleaned)
+
+        # Try to find a JSON block (array or object)
+        m = re.search(r"(\[.*\]|\{.*\})", cleaned, re.DOTALL)
+        if not m:
+            return None
+        candidate = m.group(1)
+        try:
+            return json.loads(candidate)
+        except Exception:
+            return None
 
     def _evaluate_checks(self, parsed_checks, threshold=0.75):
         """
@@ -185,14 +215,14 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
         all_confident = len(low) == 0
         return {"all_confident": all_confident, "low_confidence_checks": low, "failing_checks": failing, "per_check": per_check}
 
-    def _refine_prompt_for_failed_checks(self, enhanced_prompt, analysis_text, failed_checks):
+    def _refine_prompt_for_failed_checks(self, enhanced_prompt: str, analysis_text: str, failed_checks: List[Dict[str, Any]]) -> str:
         """
         Ask the chat model to produce a refined/enhanced image prompt that addresses
         the failures reported in `failed_checks` using context from `analysis_text` and
         the current `enhanced_prompt`. Returns a new prompt string (or the original
         enhanced_prompt if refinement fails).
         """
-        print("🛠️  Refining prompt based on analysis to address failed checks...")
+        logging.getLogger(__name__).info("Refining prompt based on analysis to address failed checks...")
 
         # Build the instruction for prompt refinement
         system_message = (
@@ -232,10 +262,10 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
             response.raise_for_status()
             result = response.json()
             refined = result['choices'][0]['message']['content'].strip()
-            print(f"✅ Prompt refined: {refined}\n")
+            logging.getLogger(__name__).info("Prompt refined: %s", refined)
             return refined
         except Exception as e:
-            print(f"⚠️  Could not refine prompt: {e}. Using previous prompt.")
+            logging.getLogger(__name__).exception("Could not refine prompt: %s. Using previous prompt.", e)
             return enhanced_prompt
     
     def generate_image(self, prompt, image_model=None, strength=None, guidance_scale=None, num_inference_steps=None):
@@ -257,7 +287,7 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
         guidance_scale = guidance_scale if guidance_scale is not None else self.guidance_scale
         num_inference_steps = num_inference_steps if num_inference_steps is not None else self.num_inference_steps
 
-        print(f"🎨 Generating image with {image_model} (strength={strength}, guidance_scale={guidance_scale}, steps={num_inference_steps})...")
+        logging.getLogger(__name__).info("Generating image with %s (strength=%s, guidance_scale=%s, steps=%s)", image_model, strength, guidance_scale, num_inference_steps)
 
         payload = {
             "model": image_model,
@@ -315,18 +345,18 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
                         print("❌ Could not parse image generation response")
                         return None
 
-            print(f"✅ Image generated successfully!\n")
+            logging.getLogger(__name__).info("Image generated successfully")
             return image_ref
             
         except requests.exceptions.RequestException as e:
-            print(f"❌ Error generating image: {e}")
+            logging.getLogger(__name__).exception("Error generating image: %s", e)
             return None
     
     def download_image(self, image_url, output_dir=None):
         """
         Download the generated image
         """
-        print(f"⬇️  Downloading image...")
+        logging.getLogger(__name__).info("Downloading image...")
         # Determine output dir from parameter or config
         output_dir = output_dir or self.config.get("output_dir", "generated_images")
         Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -352,14 +382,13 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
             with open(filename, 'wb') as f:
                 f.write(image_bytes)
 
-            print(f"✅ Image saved to: {filename}\n")
+            logging.getLogger(__name__).info("Image saved to: %s", filename)
             return str(filename)
-
         except Exception as e:
-            print(f"❌ Error downloading image: {e}")
+            logging.getLogger(__name__).exception("Error downloading image: %s", e)
             return None
     
-    def analyze_image(self, image_path, checks=None):
+    def analyze_image(self, image_path: str, checks: Optional[List[str]] = None) -> Any:
         """
         Analyze the generated image using a vision model.
 
@@ -372,7 +401,7 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
         and brief evidence/explanation for each check. If the model doesn't
         produce JSON, the raw text response is returned.
         """
-        print(f"🔍 Analyzing image content...")
+        logging.getLogger(__name__).info("Analyzing image content: %s", image_path)
 
         # Read and encode image
         with open(image_path, 'rb') as f:
@@ -431,50 +460,30 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
 
             # Try to parse JSON if checks were requested
             if checks:
-                # The model is instructed to return a JSON array; attempt to parse it
                 parsed = None
-                try:
-                    # If the API returns a string, it may be directly parseable
-                    if isinstance(analysis, str):
-                        try:
-                            parsed = json.loads(analysis)
-                        except Exception:
-                            # Attempt to be robust: strip common Markdown code fences and surrounding text,
-                            # then search for the first JSON array/object and parse it.
-                            cleaned = analysis.strip()
-                            # remove triple-backtick fences if present
-                            cleaned = re.sub(r"^```[a-zA-Z0-9]*\n", "", cleaned)
-                            cleaned = re.sub(r"\n```$", "", cleaned)
+                if isinstance(analysis, str):
+                    parsed = self._extract_json_from_text(analysis)
+                else:
+                    parsed = analysis
 
-                            # Try to find a JSON block (array or object)
-                            m = re.search(r"(\[.*\]|\{.*\})", cleaned, re.DOTALL)
-                            if m:
-                                candidate = m.group(1)
-                                parsed = json.loads(candidate)
-                            else:
-                                raise
-                    else:
-                        # Some providers may already return structured data
-                        parsed = analysis
-
-                    print(f"✅ Structured analysis complete:\n{json.dumps(parsed, indent=2)}\n")
+                if parsed is not None:
+                    logging.getLogger(__name__).info("Structured analysis parsed successfully")
                     return parsed
-
-                except Exception:
-                    # If parsing fails, fall back to raw text
-                    print("⚠️  Could not parse structured JSON from model. Returning raw text analysis.")
-                    print(f"Raw analysis:\n{analysis}\n")
-                    return analysis
+                # fallback
+                logging.getLogger(__name__).warning("Could not parse structured JSON from model; returning raw text analysis")
+                logging.getLogger(__name__).debug("Raw analysis: %s", analysis)
+                return analysis
 
             # No checks requested — return the free-text analysis
-            print(f"✅ Analysis complete:\n{analysis}\n")
+            logging.getLogger(__name__).info("Analysis complete")
+            logging.getLogger(__name__).debug("Analysis content: %s", analysis)
             return analysis
 
         except requests.exceptions.RequestException as e:
             print(f"❌ Error analyzing image: {e}")
             return None
     
-    def run_pipeline(self, user_input, image_model=None, analyze_checks=None, analyze_confidence_threshold=None, max_analyze_retries=None):
+    def run_pipeline(self, user_input: str, image_model: Optional[str] = None, analyze_checks: Optional[List[str]] = None, analyze_confidence_threshold: Optional[float] = None, max_analyze_retries: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """
         Run the complete pipeline: enhance prompt -> generate image -> analyze
         """
@@ -492,33 +501,33 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
         threshold = analyze_confidence_threshold if analyze_confidence_threshold is not None else self.config.get("analyze_confidence_threshold")
         max_retries = max_analyze_retries if max_analyze_retries is not None else self.config.get("analyze_max_retries")
 
-        attempt = 0
         # separator after enhancement
-        print("\n" + "=" * 80 + "\n")
-        
-        # Loop: generate -> download -> analyze -> if checks present, evaluate confidence -> refine prompt and retry
+        logging.getLogger(__name__).info("Starting generation/analysis attempts")
+
         final_result = None
-        while True:
-            attempt += 1
-            print(f"\n--- Attempt {attempt} / {max_retries + 1 if max_retries is not None else 'unbounded'} ---\n")
+        # Use a bounded retry loop with exponential backoff
+        max_retries = int(max_retries) if max_retries is not None else int(self.config.get("analyze_max_retries", 2))
+        threshold = float(threshold)
+        for attempt in range(1, max_retries + 2):
+            logging.getLogger(__name__).info("Attempt %d / %d", attempt, max_retries + 1)
 
             # Step 2: Generate image
             image_url = self.generate_image(enhanced_prompt, image_model)
             if not image_url:
                 print("❌ Image generation failed — aborting pipeline.")
                 return None
-            print("\n" + "=" * 80 + "\n")
+            logging.getLogger(__name__).info("Generation complete; proceeding to download")
 
             # Step 3: Download image
             image_path = self.download_image(image_url)
             if not image_path:
                 print("❌ Image download failed — aborting pipeline.")
                 return None
-            print("\n" + "=" * 80 + "\n")
+            logging.getLogger(__name__).info("Download complete; proceeding to analysis")
 
             # Step 4: Analyze image (pass through any requested checks)
             analysis = self.analyze_image(image_path, checks=analyze_checks)
-            print("\n" + "=" * 80 + "\n")
+            logging.getLogger(__name__).info("Analysis complete for this attempt")
 
             # If no checks requested, accept the first analysis and finish
             if not analyze_checks:
@@ -535,16 +544,15 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
             eval_info = None
             if isinstance(analysis, list):
                 eval_info = self._evaluate_checks(analysis, threshold=threshold)
-                # Friendly diagnostic print
                 agg_confidence = min([p['confidence'] for p in eval_info['per_check']]) if eval_info['per_check'] else 0.0
-                print(f"🔎 Min per-check confidence: {agg_confidence} — failing checks: {len(eval_info['failing_checks'])} — low-confidence checks: {len(eval_info['low_confidence_checks'])}")
+                logging.getLogger(__name__).info("Min per-check confidence: %s — failing checks: %d — low-confidence checks: %d", agg_confidence, len(eval_info['failing_checks']), len(eval_info['low_confidence_checks']))
             else:
                 # analysis is raw text or None — treat as low-confidence and try to refine prompt
-                print("⚠️  Analysis was not structured; treating as low-confidence for refinement.")
+                logging.getLogger(__name__).warning("Analysis was not structured; treating as low-confidence for refinement.")
 
             # Determine if success: require all checks to be confident AND none failing
             if isinstance(analysis, list) and eval_info and eval_info['all_confident'] and len(eval_info['failing_checks']) == 0:
-                print("✅ All checks passed with sufficient confidence. Accepting results.")
+                logging.getLogger(__name__).info("All checks passed with sufficient confidence. Accepting results.")
                 final_result = {
                     "original_prompt": user_input,
                     "enhanced_prompt": enhanced_prompt,
@@ -556,8 +564,8 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
                 break
 
             # If we reached max retries, accept final result (best-effort)
-            if max_retries is not None and attempt > max_retries:
-                print("⚠️  Reached max retries — returning last analysis result (may not meet threshold).")
+            if attempt > max_retries:
+                logging.getLogger(__name__).warning("Reached max retries — returning last analysis result (may not meet threshold).")
                 final_result = {
                     "original_prompt": user_input,
                     "enhanced_prompt": enhanced_prompt,
@@ -575,7 +583,10 @@ Keep your response concise but descriptive - just the enhanced prompt, nothing e
 
             failed_for_refinement = eval_info['failing_checks'] if eval_info else []
             enhanced_prompt = self._refine_prompt_for_failed_checks(enhanced_prompt, analysis_text, failed_for_refinement)
-            # Continue loop to regenerate image with the refined prompt
+            # backoff before next retry (avoid hammering the API)
+            sleep_seconds = min(2 ** (attempt - 1), 10)
+            logging.getLogger(__name__).info("Waiting %s seconds before retrying...", sleep_seconds)
+            time.sleep(sleep_seconds)
 
         print("=" * 60)
         print("✨ Pipeline Complete!")
